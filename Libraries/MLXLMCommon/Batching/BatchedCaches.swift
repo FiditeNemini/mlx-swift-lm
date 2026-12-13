@@ -55,6 +55,7 @@ public func mergeCaches(_ caches: [any KVCache]) throws -> any BatchableKVCache 
     }
     let batch: any BatchableKVCache.Type
     switch first {
+    case is RowBatchedKVCache: batch = RowBatchKVCache.self
     case let own as any BatchableKVCache: batch = type(of: own)
     case is KVCacheSimple: batch = BatchKVCache.self
     case is RotatingKVCache: batch = BatchRotatingKVCache.self
@@ -359,5 +360,96 @@ extension CacheList: BatchableKVCache {
             try mergeCaches(caches.map { $0.children[index] })
         }
         return CacheList(caches: merged)
+    }
+}
+
+
+// MARK: - Minions D-038 trial: rows batched one at a time
+
+/// A cache whose rows join a batch as they are: the batch keeps each row's own cache
+/// (``RowBatchKVCache``) and the model runs that layer one row at a time. For caches whose
+/// kernels read a single row's layout (Inkling 2's attention and convolution states).
+public protocol RowBatchedKVCache: KVCache {}
+
+extension DirectAttentionKVCache: RowBatchedKVCache {}
+extension ConvolutionStatesCache: RowBatchedKVCache {}
+
+/// The rows of a ``RowBatchedKVCache`` layer: one single-row cache per row, never padded.
+/// ``KVCache/offset`` is the longest row; call ``sync()`` after the rows change.
+public final class RowBatchKVCache: BaseKVCache, BatchableKVCache {
+    public private(set) var rows: [any KVCache]
+
+    public init(rows: [any KVCache]) {
+        self.rows = rows
+        super.init()
+        sync()
+    }
+
+    public func sync() { offset = rows.map(\.offset).max() ?? 0 }
+
+    public func filter(batchIndices: MLXArray) {
+        rows = batchIndices.asArray(Int32.self).map { rows[Int($0)] }
+        sync()
+    }
+
+    public func extend(other: any KVCache) {
+        guard let other = other as? RowBatchKVCache else {
+            preconditionFailure("A RowBatchKVCache extends only with a RowBatchKVCache")
+        }
+        rows += other.rows
+        sync()
+    }
+
+    public func validateExtension(other: any KVCache) throws {
+        guard other is RowBatchKVCache else {
+            throw KVCacheError(message: "A RowBatchKVCache extends only with a RowBatchKVCache")
+        }
+    }
+
+    public func extract(_ index: Int) -> any KVCache { rows[index].copy() }
+
+    public static func merge(_ caches: [any KVCache]) throws -> any BatchableKVCache {
+        var rows: [any KVCache] = []
+        for cache in caches {
+            if let batch = cache as? RowBatchKVCache {
+                rows += batch.rows.map { $0.copy() }
+            } else if cache is RowBatchedKVCache {
+                rows.append(cache.copy())
+            } else {
+                throw KVCacheError(message: "\(type(of: cache)) is not batched by rows")
+            }
+        }
+        return RowBatchKVCache(rows: rows)
+    }
+
+    public override func innerState() -> [MLXArray] { rows.flatMap { $0.innerState() } }
+
+    public override var state: [MLXArray] {
+        get { rows.flatMap { $0.innerState() } }
+        set { preconditionFailure("RowBatchKVCache rows are saved one at a time (extract)") }
+    }
+
+    public override func copy() -> any KVCache { RowBatchKVCache(rows: rows.map { $0.copy() }) }
+
+    public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        preconditionFailure("RowBatchKVCache rows are updated one at a time")
+    }
+}
+
+/// A sliding-window cache batched by rows (Inkling 2's kernels read one row's ring layout):
+/// a `RotatingKVCache` that keeps its class through `copy()`.
+public final class RowBatchedRotatingKVCache: RotatingKVCache, RowBatchedKVCache {
+    /// The cache `made` (empty), as this class.
+    public convenience init(_ made: KVCache) {
+        self.init(maxSize: 1)
+        metaState = made.metaState
+    }
+
+    public override func copy() -> any KVCache {
+        let new = RowBatchedRotatingKVCache(maxSize: 1)
+        let s = state
+        if !s.isEmpty { new.state = s.map { $0[.ellipsis] } }
+        new.metaState = metaState
+        return new
     }
 }

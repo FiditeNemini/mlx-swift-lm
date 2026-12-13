@@ -1499,6 +1499,31 @@ private final class Inkling2DecoderLayer: Module {
         _ hidden: MLXArray, blocks: MLXArray?, cache: CacheList?, convolutionMask: MLXArray?,
         messages bank: (MLXArray, Int)?, masks: Inkling2DecodeMasks
     ) -> (MLXArray, MLXArray) {
+        // Minions D-038 trial: a batch by rows decodes together except attention, which
+        // `decode` runs one row at a time; the rows' convolution states are stacked for the
+        // step and written back to each row after it.
+        if let cache, let rowStates = cache[1] as? RowBatchKVCache {
+            precondition(
+                hidden.dim(1) == 1 && hidden.dtype == .bfloat16
+                    && Device.defaultDevice().deviceType == .gpu,
+                "Inkling 2 batches decode steps only (bfloat16, GPU)")
+            let stacked = ArraysCache(size: 4)
+            for slot in 0 ..< 4 {
+                let parts = rowStates.rows.compactMap { ($0 as? ArraysCache)?[slot] }
+                if parts.count == rowStates.rows.count {
+                    stacked[slot] = concatenated(parts, axis: 0)
+                }
+            }
+            let result = decode(
+                hidden, blocks: blocks, cache: cache, convolutionCache: stacked, bank: bank)
+            for (b, row) in rowStates.rows.enumerated() {
+                commitConvolutions(
+                    (0 ..< 4).map { stacked[$0]![b ..< (b + 1)] }, windows: nil, count: 1,
+                    to: row as! ArraysCache)
+            }
+            rowStates.sync()
+            return result
+        }
         if let cache, let convolutionCache = cache[1] as? ArraysCache, hidden.dim(1) == 1,
             hidden.dtype == .bfloat16, convolutionMask == nil,
             Inkling2Attention.supportsDecode(cache[0]),
@@ -1646,9 +1671,34 @@ private final class Inkling2DecoderLayer: Module {
             inputs = [inputs[0], inputs[0], inputs[0]]
         }
 
-        let (attentionOutput, keyState, valueState) = attention.decode(
-            queryInput: inputs[0], keyInput: inputs[1], valueInput: inputs[2], cache: cache[0],
-            states: (state(0, kvDims), state(1, kvDims)))
+        let attentionOutput: MLXArray
+        let keyState: MLXArray
+        let valueState: MLXArray
+        if let rowCaches = cache[0] as? RowBatchKVCache {
+            // Minions D-038 trial: one row at a time, on its own cache and today's kernels.
+            let keys = state(0, kvDims)
+            let values = state(1, kvDims)
+            var outputs: [MLXArray] = []
+            var keyStates: [MLXArray] = []
+            var valueStates: [MLXArray] = []
+            for (b, row) in rowCaches.rows.enumerated() {
+                let r = b ..< (b + 1)
+                let out = attention.decode(
+                    queryInput: inputs[0][r], keyInput: inputs[1][r], valueInput: inputs[2][r],
+                    cache: row, states: (keys[r], values[r]))
+                outputs.append(out.0)
+                keyStates.append(out.1)
+                valueStates.append(out.2)
+            }
+            rowCaches.sync()
+            attentionOutput = concatenated(outputs, axis: 0)
+            keyState = concatenated(keyStates, axis: 0)
+            valueState = concatenated(valueStates, axis: 0)
+        } else {
+            (attentionOutput, keyState, valueState) = attention.decode(
+                queryInput: inputs[0], keyInput: inputs[1], valueInput: inputs[2],
+                cache: cache[0], states: (state(0, kvDims), state(1, kvDims)))
+        }
 
         // The MoE input from the blocks and the residual after the attention.
         var blocks = blocks?.reshaped(-1, rows, dims)
@@ -1954,7 +2004,8 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider {
         return try text.layerVisits.map { layer in
             let attention: KVCache =
                 text.isSliding(layer)
-                ? try makeSlidingWindowKVCache(parameters: parameters, window: text.slidingWindow)
+                ? RowBatchedRotatingKVCache(
+                    try makeSlidingWindowKVCache(parameters: parameters, window: text.slidingWindow))
                 : try makeAttentionKVCache(parameters: parameters) as? RotatingKVCache
                     ?? DirectAttentionKVCache()
             return CacheList(
